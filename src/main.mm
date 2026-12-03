@@ -4,6 +4,7 @@
 #include "provenance.mm"
 #include "tests_core.mm"
 #include "tests_more.mm"
+#include "tests_extra.mm"
 #include "micro.mm"
 #include "compile_bench.mm"
 #include "scene.mm"
@@ -13,8 +14,8 @@ static void usage() {
        "\n"
        "Selección\n"
        "  --device NOMBRE           GPU por nombre (por defecto NVIDIA)\n"
-       "  --suites a,b              tests, micro, compile, scene (por defecto todas)\n"
-       "  --tests-only | --micro-only | --compile-only | --scene-only\n"
+       "  --suites a,b              tests, micro, compile, scene, extra (por defecto todas)\n"
+       "  --tests-only | --micro-only | --compile-only | --scene-only | --extra-only\n"
        "  --only n1,pref*           solo estas pruebas (nombre exacto o prefijo con *)\n"
        "  --test-repeat N           repite cada prueba N veces (no la escena)\n"
        "  --timeout-ms N            límite por command buffer (10000); si se pasa, informe y salida 3\n"
@@ -149,6 +150,7 @@ int main(int argc, const char **argv) {
     registerMoreTests();
     registerRasterTests();
     registerTextureTests();
+    registerExtraTests();
     registerMicro();
     registerCompile();
     registerScene();
@@ -182,6 +184,7 @@ int main(int argc, const char **argv) {
       else if (a == "--micro-only") opt.suites = {"micro"};
       else if (a == "--compile-only") opt.suites = {"compile"};
       else if (a == "--scene-only") opt.suites = {"scene"};
+      else if (a == "--extra-only") opt.suites = {"extra"};
       else if (a == "--only") {
         auto v = splitList(val());
         opt.only.insert(opt.only.end(), v.begin(), v.end());
@@ -254,8 +257,8 @@ int main(int argc, const char **argv) {
       return 2;
     }
     for (auto &s : opt.suites)
-      if (s != "tests" && s != "micro" && s != "compile" && s != "scene") {
-        fprintf(stderr, "--suites: tests, micro, compile, scene\n");
+      if (s != "tests" && s != "micro" && s != "compile" && s != "scene" && s != "extra") {
+        fprintf(stderr, "--suites: tests, micro, compile, scene, extra\n");
         return 2;
       }
 
@@ -375,7 +378,7 @@ int main(int argc, const char **argv) {
     gPipelines = [NSMutableArray array];
     NSISO8601DateFormatter *iso = [NSISO8601DateFormatter new];
     NSMutableDictionary *options = [@{
-      @"suites" : [[NSArray arrayWithObjects:@"tests", @"micro", @"compile", @"scene", nil]
+      @"suites" : [[NSArray arrayWithObjects:@"tests", @"micro", @"compile", @"scene", @"extra", nil]
           filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSString *s, NSDictionary *) {
             return opt.suites.count(s.UTF8String) > 0;
           }]],

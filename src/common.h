@@ -41,7 +41,7 @@ using Clock = std::chrono::steady_clock;
 // ---- opciones ----------------------------------------------------------------------------------------------------
 struct Options {
   std::vector<std::string> only;  // nombres o prefijos con *
-  std::set<std::string> suites = {"tests", "micro", "compile", "scene"};
+  std::set<std::string> suites = {"tests", "micro", "compile", "scene", "extra"};
   int testRepeat = 1;
   double timeoutMs = 10000;
   uint64_t seed = 0;
