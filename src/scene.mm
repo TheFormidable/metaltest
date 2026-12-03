@@ -462,7 +462,8 @@ static RunOut sceneRun(Scene &S, int run, TimingMode mode, double seconds, long 
   std::vector<double> interval, gpu, latency, encode, cpu, dwait, presentIv, passes[P_COUNT];
   long dropped = 0;
   int thMax = th0;
-  double lastPresented = NAN;
+  double lastPresented = NAN, firstPresented = NAN;
+  long presentedN = 0;
   for (size_t i = 0; i < fr.size(); i++) {
     const FrameRec &r = *fr[i];
     if (i) interval.push_back(r.completeAt - fr[i - 1]->completeAt);
@@ -475,7 +476,9 @@ static RunOut sceneRun(Scene &S, int run, TimingMode mode, double seconds, long 
       if (!(r.presentedAt > 0)) dropped++;
       else {
         if (std::isfinite(lastPresented)) presentIv.push_back((r.presentedAt - lastPresented) * 1000);
+        else firstPresented = r.presentedAt;
         lastPresented = r.presentedAt;
+        presentedN++;
       }
     }
     thMax = std::max(thMax, r.thermal);
@@ -510,6 +513,13 @@ static RunOut sceneRun(Scene &S, int run, TimingMode mode, double seconds, long 
     d[@"drawable_wait_ms"] = summ(dwait);
     d[@"present_interval_ms"] = summ(presentIv);
     d[@"frames_not_presented"] = @(dropped);
+    // three rates, never mixed: completed = GPU finished the frame, presented = the compositor showed it
+    // (presentedTime), dropped = completed but never shown
+    double pspan = presentedN > 1 ? lastPresented - firstPresented : 0;
+    d[@"fps_completed"] = num(out.fps);
+    d[@"fps_presented"] = num(pspan > 0 ? double(presentedN - 1) / pspan : NAN);
+    d[@"frames_presented"] = @(presentedN);
+    d[@"frames_dropped_pct"] = num(count > 0 ? 100.0 * dropped / count : NAN);
   }
   if (mode != TM_OFF) {
     NSMutableDictionary *pd = [NSMutableDictionary dictionary];
@@ -530,6 +540,8 @@ static RunOut sceneRun(Scene &S, int run, TimingMode mode, double seconds, long 
   d[@"counters_delta"] = cd;
   return out;
 }
+
+#include "scene_ref.mm"
 
 // ---- capturas y referencia ---------------------------------------------------------------------------------------
 static std::vector<uint8_t> sceneImage(Scene &S, long frame) {
@@ -576,7 +588,37 @@ static NSString *fnv(const std::vector<uint8_t> &v) {
   }
   return fmt(@"%016llx", (unsigned long long)h);
 }
-static NSMutableArray *sceneSnapshots(Scene &S) {
+// a against b (RGBA8, same size): PSNR, pixels off by more than tol in any channel, the largest channel difference
+struct ImgCmp {
+  double psnr = INFINITY, badPct = 0;
+  int maxDiff = 0;
+  bool identical = true;
+};
+static ImgCmp compareRGBA(const uint8_t *a, const uint8_t *b, size_t px, int tol, std::vector<uint8_t> *diffImg) {
+  ImgCmp r;
+  double se = 0;
+  size_t badPx = 0;
+  if (diffImg) diffImg->assign(px * 4, 0);
+  for (size_t i = 0; i < px; i++) {
+    int m = 0;
+    for (int j = 0; j < 3; j++) {
+      int dd = abs(int(a[i * 4 + j]) - int(b[i * 4 + j]));
+      se += double(dd) * dd;
+      m = std::max(m, dd);
+      if (diffImg) (*diffImg)[i * 4 + j] = uint8_t(std::min(255, dd * 8));
+    }
+    if (diffImg) (*diffImg)[i * 4 + 3] = 255;
+    r.maxDiff = std::max(r.maxDiff, m);
+    badPx += m > tol;
+  }
+  double mse = se / double(px * 3);
+  r.psnr = mse > 0 ? 10 * log10(255.0 * 255.0 / mse) : INFINITY;
+  r.badPct = 100.0 * double(badPx) / double(px);
+  r.identical = se == 0;
+  return r;
+}
+static NSMutableArray *sceneSnapshots(Scene &S, NSString **cpuFail) {
+  NSMutableArray *cpuBad = [NSMutableArray array];
   NSMutableArray *snaps = [NSMutableArray array];
   for (long f : opt.snapFrames) {
     auto a = sceneImage(S, f), b = sceneImage(S, f);
@@ -596,7 +638,32 @@ static NSMutableArray *sceneSnapshots(Scene &S) {
     [[NSData dataWithBytes:a.data() length:a.size()] writeToFile:raw atomically:YES];
     bool pngOk = writePNG(a, S.w, S.h, png);
     if (f == opt.snapFrames.front()) writePNG(a, S.w, S.h, [outBase stringByAppendingString:@".png"]);  // nombre de la 0.1
+    id cpuRef = @"off (--no-cpu-reference)";
+    if (opt.cpuReference) {
+      double ms = 0;
+      auto ref = sceneReferenceImage(S.w, S.h, S.steps, S.iterations, S.objects, f, &ms);
+      std::vector<uint8_t> diff;
+      ImgCmp c = compareRGBA(a.data(), ref.data(), size_t(S.w * S.h), opt.refTolerance, &diff);
+      NSString *refPng = fmt(@"%@.frame%ld.cpuref.png", outBase, f), *diffPng = fmt(@"%@.frame%ld.cpuref.diff.png", outBase, f);
+      writePNG(ref, S.w, S.h, refPng);
+      writePNG(diff, S.w, S.h, diffPng);
+      bool pass = c.psnr >= opt.cpuRefPsnr && c.badPct <= opt.cpuRefBadPct;
+      if (!pass) [cpuBad addObject:fmt(@"frame %ld PSNR %.1f dB, %.2f%% pixels off by more than %d", f, c.psnr, c.badPct, opt.refTolerance)];
+      cpuRef = @{
+        @"status" : pass ? @"PASS" : @"FAIL",
+        @"psnr_db" : std::isfinite(c.psnr) ? (id)@(c.psnr) : (id)@"inf",
+        @"bad_pixel_percent" : @(c.badPct),
+        @"max_channel_diff" : @(c.maxDiff),
+        @"identical" : @(c.identical),
+        @"thresholds" : @{@"min_psnr_db" : @(opt.cpuRefPsnr), @"max_bad_pixel_percent" : @(opt.cpuRefBadPct), @"channel_tolerance" : @(opt.refTolerance)},
+        @"reference_png" : refPng,
+        @"diff_png_x8" : diffPng,
+        @"cpu_ms" : @(ms),
+        @"oracle" : @"C++ port of scene.metal in double precision, half/unorm8 rounding at every stored target, Metal rasterisation rules"
+      };
+    }
     [snaps addObject:@{
+      @"cpu_reference" : cpuRef,
       @"frame" : @(f),
       @"width" : @(S.w),
       @"height" : @(S.h),
@@ -611,7 +678,48 @@ static NSMutableArray *sceneSnapshots(Scene &S) {
     }];
     require(hi - lo > 20 && opaque == S.w * S.h, fmt(@"frame %ld: image is flat or alpha invalid", f));
   }
+  *cpuFail = cpuBad.count ? [cpuBad componentsJoinedByString:@"; "] : nil;
   return snaps;
+}
+// --check-cpu-reference REPORT.json: CPU only, no Metal device. Compares the raw snapshots a scene run already saved
+// against the CPU oracle, so the oracle itself can be checked against frames from any driver. Exit 0 if every
+// snapshot passes, 1 if one fails, 2 if the report cannot be used.
+static int sceneCpuReferenceCheck(NSString *reportPath) {
+  NSData *jd = [NSData dataWithContentsOfFile:reportPath];
+  NSDictionary *rep = jd ? [NSJSONSerialization JSONObjectWithData:jd options:0 error:nil] : nil;
+  NSDictionary *sc = [rep isKindOfClass:[NSDictionary class]] ? rep[@"scene"] : nil;
+  NSArray *snaps = [sc isKindOfClass:[NSDictionary class]] ? sc[@"snapshots"] : nil;
+  if (![snaps isKindOfClass:[NSArray class]] || !snaps.count) {
+    fprintf(stderr, "--check-cpu-reference: %s has no scene.snapshots\n", reportPath.UTF8String);
+    return 2;
+  }
+  uint32_t steps = [sc[@"ray_steps"] unsignedIntValue], iters = [sc[@"fractal_iterations"] unsignedIntValue],
+           objects = [sc[@"instances"] unsignedIntValue];
+  NSString *dir = [reportPath stringByDeletingLastPathComponent];
+  int rc = 0;
+  for (NSDictionary *s in snaps) {
+    NSUInteger W = [s[@"width"] unsignedIntegerValue], H = [s[@"height"] unsignedIntegerValue];
+    long f = [s[@"frame"] longValue];
+    NSString *raw = s[@"raw_rgba"];
+    NSData *img = [raw isKindOfClass:[NSString class]] ? [NSData dataWithContentsOfFile:raw] : nil;
+    if (!img && [raw isKindOfClass:[NSString class]]) img = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:raw.lastPathComponent]];
+    if (!img || img.length != W * H * 4) {
+      fprintf(stderr, "frame %ld: raw snapshot missing or wrong size\n", f);
+      return 2;
+    }
+    double ms = 0;
+    auto ref = sceneReferenceImage(W, H, steps, iters, objects, f, &ms);
+    std::vector<uint8_t> diff;
+    ImgCmp c = compareRGBA((const uint8_t *)img.bytes, ref.data(), W * H, opt.refTolerance, &diff);
+    NSString *base = [dir stringByAppendingPathComponent:fmt(@"cpucheck.frame%ld", f)];
+    writePNG(ref, W, H, [base stringByAppendingString:@".cpuref.png"]);
+    writePNG(diff, W, H, [base stringByAppendingString:@".diff.png"]);
+    bool pass = c.psnr >= opt.cpuRefPsnr && c.badPct <= opt.cpuRefBadPct;
+    if (!pass) rc = 1;
+    printf("frame %ld %lux%lu steps %u iters %u objects %u: %s PSNR %.2f dB, %.4f%% px off by >%d, max diff %d, cpu %.0f ms\n", f,
+           (unsigned long)W, (unsigned long)H, steps, iters, objects, pass ? "PASS" : "FAIL", c.psnr, c.badPct, opt.refTolerance, c.maxDiff, ms);
+  }
+  return rc;
 }
 static NSDictionary *sceneReference(NSArray *snaps, NSString **failure) {
   NSData *jd = [NSData dataWithContentsOfFile:opt.reference];
@@ -802,6 +910,9 @@ static NSString *sceneBenchmark() {
     [runDicts addObject:runs.back().dict];
     printf("RUN %d: %.2f FPS, frame p50 %.3f ms, p99 %.3f ms, 1%% low %.1f FPS, GPU p50 %.3f ms\n", r, runs.back().fps, runs.back().frameP50,
            runs.back().frameP99, runs.back().low1, runs.back().gpuP50);
+    if (NSNumber *pf = runs.back().dict[@"fps_presented"]; [pf isKindOfClass:[NSNumber class]])
+      printf("RUN %d present: completed %.2f FPS, presented %.2f FPS, %ld presented, %.2f%% dropped\n", r, runs.back().fps,
+             pf.doubleValue, [runs.back().dict[@"frames_presented"] longValue], [runs.back().dict[@"frames_dropped_pct"] doubleValue]);
     fflush(stdout);
     if (S.win && !S.win.visible) break;
   }
@@ -815,7 +926,8 @@ static NSString *sceneBenchmark() {
     haveTiming = true;
   }
   if (opt.guiProgress) printf("MT_UI_PHASE\tsnapshots\t0\n");
-  NSMutableArray *snaps = sceneSnapshots(S);
+  NSString *cpuFail = nil;
+  NSMutableArray *snaps = sceneSnapshots(S, &cpuFail);
   NSString *refFail = nil;
   NSDictionary *refDict = opt.reference ? sceneReference(snaps, &refFail) : nil;
 
@@ -856,7 +968,8 @@ static NSString *sceneBenchmark() {
     },
     @"pass_timing" : @{@"mode" : @(kTimingNames[tmode]), @"why" : why ?: @"", @"run" : haveTiming ? (id)timing.dict : (id)[NSNull null]},
     @"snapshots" : snaps,
-    @"image_validation" : refDict ? (id)refDict : (id)@"none: pass --reference <report.json of a trusted run> to compare pixels"
+    @"image_validation" : refDict ? (id)refDict : (id)@"none: pass --reference <report.json of a trusted run> to compare pixels",
+    @"cpu_reference_validation" : !opt.cpuReference ? @"off (--no-cpu-reference)" : cpuFail ? (id)cpuFail : (id)@"PASS: every snapshot matches the CPU reference"
   } mutableCopy];
   NSMutableArray *fpsArr = [NSMutableArray array];
   for (double f : fps) [fpsArr addObject:num(f)];
@@ -925,13 +1038,14 @@ static NSString *sceneBenchmark() {
   flush();
   if (S.win) [S.win close];
   require(!refFail, [@"image differs from the reference: " stringByAppendingString:refFail ?: @""]);
+  require(!cpuFail, [@"image differs from the CPU reference: " stringByAppendingString:cpuFail ?: @""]);
   printf("RESULT %.2f FPS (p50 %.3f ms, p99 %.3f ms, 1%% low %.1f FPS)%s\n", runs.size() > 1 ? mean : r0.fps, aP50, aP99, aLow1,
          runs.size() > 1 ? fmt(@", %zu runs CI95 %.2f..%.2f", runs.size(), mean - half, mean + half).UTF8String : "");
   NSString *det = [snaps.firstObject[@"deterministic"] boolValue] ? @"deterministic" : @"NOT deterministic on re-render";
-  return fmt(@"%.2f FPS%@, frame p50 %.3f ms / p99 %.3f ms, 1%% low %.1f FPS, GPU p50 %.3f ms, %d in flight; passes (%s, ms p50): %@; image %@%@",
+  return fmt(@"%.2f FPS%@, frame p50 %.3f ms / p99 %.3f ms, 1%% low %.1f FPS, GPU p50 %.3f ms, %d in flight; passes (%s, ms p50): %@; image %@%@%@",
              runs.size() > 1 ? mean : r0.fps, runs.size() > 1 ? fmt(@" (mean of %zu, CI95 +-%.2f)", runs.size(), half) : @"", aP50,
              aP99, aLow1, aGpu, S.inflightCount, kTimingNames[tmode], ps.length ? ps : @"none", det,
-             refDict ? @", matches the reference" : @"");
+             refDict ? @", matches the reference" : @"", opt.cpuReference ? @", matches the CPU reference" : @"");
 }
 
 static void registerScene() {

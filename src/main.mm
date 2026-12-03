@@ -49,7 +49,10 @@ static void usage() {
        "  --pass-timing auto|stage|encoder|blit|split|counters|off   (ejecución aparte y corta)\n"
        "  --window [--vsync] [--drawables 2|3]   --unretained   --csv\n"
        "  --gui-progress            eventos de progreso para la GUI\n"
-       "  --snapshot-frames 0,240   --reference otro_report.json [--ref-psnr 30 --ref-bad-pct 1 --ref-tolerance 8]\n");
+       "  --snapshot-frames 0,240   --reference otro_report.json [--ref-psnr 30 --ref-bad-pct 1 --ref-tolerance 8]\n"
+       "  --no-cpu-reference        no comparar las capturas con la imagen de referencia calculada en CPU\n"
+       "                            [--cpu-ref-psnr 30 --cpu-ref-bad-pct 1]; la tolerancia por canal es --ref-tolerance\n"
+       "  --check-cpu-reference R.json  solo CPU: compara las capturas crudas de un informe de escena con el oráculo CPU\n");
 }
 
 static std::vector<std::string> splitList(const char *s) {
@@ -160,6 +163,7 @@ int main(int argc, const char **argv) {
     std::string airNir, preset = "high";
     long steps = -1, iterations = -1, objects = -1;
     std::vector<std::string> extraEnv;
+    NSString *checkCpuRef = nil;
     for (int i = 1; i < argc; i++) {
       std::string a = argv[i];
       auto val = [&]() -> const char * {
@@ -231,6 +235,10 @@ int main(int argc, const char **argv) {
       else if (a == "--ref-psnr") opt.refPsnr = atof(val());
       else if (a == "--ref-bad-pct") opt.refBadPct = atof(val());
       else if (a == "--ref-tolerance") opt.refTolerance = atoi(val());
+      else if (a == "--no-cpu-reference") opt.cpuReference = false;
+      else if (a == "--cpu-ref-psnr") opt.cpuRefPsnr = atof(val());
+      else if (a == "--cpu-ref-bad-pct") opt.cpuRefBadPct = atof(val());
+      else if (a == "--check-cpu-reference") checkCpuRef = [@(val()) stringByStandardizingPath];
       else {
         fprintf(stderr, "Opción desconocida: %s (--help)\n", a.c_str());
         return 2;
@@ -261,6 +269,8 @@ int main(int argc, const char **argv) {
         fprintf(stderr, "--suites: tests, micro, compile, scene, extra\n");
         return 2;
       }
+
+    if (checkCpuRef) return sceneCpuReferenceCheck(checkCpuRef);  // CPU only: no device, no driver
 
     output = [outArg stringByStandardizingPath];
     if (!output.isAbsolutePath) output = [[[NSFileManager defaultManager] currentDirectoryPath] stringByAppendingPathComponent:output];

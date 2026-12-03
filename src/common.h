@@ -64,6 +64,8 @@ struct Options {
   NSString *reference = nil;
   double refPsnr = 30, refBadPct = 1.0;
   int refTolerance = 8;
+  bool cpuReference = true;          // the scene's snapshots against the CPU port of scene.metal
+  double cpuRefPsnr = 30, cpuRefBadPct = 1.0;
 };
 static Options opt;
 
