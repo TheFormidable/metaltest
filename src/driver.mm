@@ -157,7 +157,8 @@ static NSArray *loadedDriverImages() {
     NSString *s = @(n);
     if ([s rangeOfString:@"GPUBundles"].location == NSNotFound && [s rangeOfString:@"nvmtl" options:NSCaseInsensitiveSearch].location == NSNotFound &&
         [s rangeOfString:@"NullMoth" options:NSCaseInsensitiveSearch].location == NSNotFound &&
-        [s rangeOfString:@"vulkan_nouveau"].location == NSNotFound && [s rangeOfString:@"libvulkan"].location == NSNotFound)
+        [s rangeOfString:@"vulkan_nouveau"].location == NSNotFound && [s rangeOfString:@"libvulkan"].location == NSNotFound &&
+        ![s.lastPathComponent hasPrefix:@"libnvg_"])
       continue;
     [a addObject:@{@"path" : s, @"uuid" : imageUUID(_dyld_get_image_header(i)) ?: @"?"}];
   }
@@ -293,6 +294,7 @@ static NSDictionary *deviceInfo() {
 
 // ---- ruta AIR a NIR por función, leída del log del plugin ---------------------------------------------------------
 static bool gDriverLogDone = false;
+static mt::DriverLog gDriverLogParsed;  // lo que leyó finishDriverLog (la procedencia lo usa)
 static void finishDriverLog() {
   if (gDriverLogDone) return;
   gDriverLogDone = true;
@@ -315,7 +317,8 @@ static void finishDriverLog() {
     return;
   }
   usleep(200 * 1000);  // el plugin escribe con fopen/fclose por línea: dar tiempo a las últimas
-  mt::DriverLog d = mt::read_driver_log(gDriverLogPath.UTF8String, getpid());
+  gDriverLogParsed = mt::read_driver_log(gDriverLogPath.UTF8String, getpid());
+  const mt::DriverLog &d = gDriverLogParsed;
   NSMutableDictionary *fns = [NSMutableDictionary dictionary];
   for (auto &kv : d.functions) {
     const mt::FunctionRoute &r = kv.second;
@@ -335,10 +338,12 @@ static void finishDriverLog() {
     @"compute_roads" : @{@"air_nir" : @(d.compute_air), @"air_nir_variants" : @(d.compute_air_var), @"spirv" : @(d.compute_spv),
                          @"spirv_variants" : @(d.compute_spv_var), @"refused_then_spirv" : @(d.compute_refused)},
     @"render_roads" : @{@"air_nir" : @(d.render_air), @"spirv" : @(d.render_spv), @"refused_then_spirv" : @(d.render_refused)},
+    @"nvidia_proprietary_roads" : @{@"kernels" : @(d.proprietary_kernels), @"pipelines" : @(d.proprietary_pipelines),
+                                    @"refused" : @(d.proprietary_refused.c_str())},
     @"warnings" : warn
   };
   // cada prueba: por qué camino fueron sus funciones
-  int air = 0, spv = 0, unk = 0;
+  int air = 0, spv = 0, unk = 0, nvs = 0;
   NSMutableSet *all = [NSMutableSet set];
   for (NSMutableDictionary *r in results) {
     NSArray *f = r[@"functions"];
@@ -361,14 +366,17 @@ static void finishDriverLog() {
   for (NSString *name in all) {
     auto it = d.functions.find(name.UTF8String);
     if (it == d.functions.end() || it->second.road.empty()) unk++;
+    else if (it->second.road == "nvidia_spirv") nvs++;
     else if (it->second.road == "spirv") spv++;
     else air++;
   }
   NSString *verdict;
   if (!d.found) verdict = @"UNVERIFIED: the driver log was not found (release plugin without NVMTL_PROCESS_ENV=1, or a root process)";
+  else if (nvs || d.proprietary_refused.size())
+    verdict = fmt(@"NOT USED: backend nvidia-proprietary (%d function(s) by the NVIDIA compiler from SPIR-V; AIR to NIR is NVK's and is never taken there)", nvs);
   else if (d.road_on == 0) verdict = fmt(@"OFF: the driver says AIR to NIR is off in this process: %s", d.road_line.c_str());
   else if (!spv && !unk && air) verdict = fmt(@"VERIFIED: all %d benchmark functions with a log line took AIR to NIR", air);
   else verdict = fmt(@"PARTIAL: %d AIR to NIR, %d SPIR-V, %d without a log line (MPS/MetalFX internals, or created before logging)", air, spv, unk);
   report[@"air_to_nir_route"] = verdict;
-  report[@"air_to_nir_counts"] = @{@"air_nir" : @(air), @"spirv" : @(spv), @"unknown" : @(unk)};
+  report[@"air_to_nir_counts"] = @{@"air_nir" : @(air), @"spirv" : @(spv), @"unknown" : @(unk), @"nvidia_spirv" : @(nvs)};
 }

@@ -12,6 +12,11 @@
 //   compute and render pipelines: AIR to NIR ON|off in PROCESO (...)
 //   compute roads in P: AIR to NIR a pipeline(s) and b variant(s), SPIR-V c pipeline(s) and d variant(s); e took ...
 //   render roads in P: AIR to NIR a pipeline(s), SPIR-V b pipeline(s); c took ...
+// Backend propietario de NVIDIA (xnu-nvg, Stage 145; NVMTL_BACKEND=nvidia-proprietary):
+//   backend nvidia-proprietary: kernel F: SPIR-V (provisional) -> NVIDIA compiler (N B, X ms)
+//   backend nvidia-proprietary: pipeline V / F: SPIR-V (provisional) -> NVIDIA compiler (N+M B)
+//   backend nvidia-proprietary: function F linked into K: SPIR-V (provisional) -> NVIDIA compiler
+//   vk: backend nvidia-proprietary REFUSED - ... (no Vulkan device, no fallback)
 // Con NVMTL_DISPATCH_TIME=1 escribe $TMPDIR/nvmtl-disptime-<pid>.log:
 //   cb N d I NOMBRE threads AxBxC tg DxExF gpu_us X gap_us Y
 #pragma once
@@ -26,7 +31,7 @@
 namespace mt {
 
 struct FunctionRoute {
-  std::string road;         // "air_nir", "spirv" o "" (sin línea)
+  std::string road;         // "air_nir", "spirv" (NVK), "nvidia_spirv" (backend propietario) o "" (sin línea)
   double ms = -1;           // tiempo que el plugin dio al camino AIR a NIR
   bool from_cache = false;  // su NIR salió de la caché de shaders
   std::string reason;       // por qué fue a SPIR-V
@@ -43,6 +48,8 @@ struct DriverLog {
   long compute_air = -1, compute_air_var = -1, compute_spv = -1, compute_spv_var = -1, compute_refused = -1;
   long render_air = -1, render_spv = -1, render_refused = -1;
   std::vector<std::string> warnings;  // líneas con fault / Xid / timed out / lost / FAILED (hasta 200)
+  long proprietary_kernels = 0, proprietary_pipelines = 0;
+  std::string proprietary_refused;     // la primera línea "vk: backend ... REFUSED"
   size_t lines = 0;
 };
 
@@ -63,21 +70,42 @@ inline void driver_log_line(DriverLog &d, const std::string &t) {
   static const std::regex on(R"(^compute and render pipelines: AIR to NIR (ON|off) in )");
   static const std::regex croads(R"(^compute roads in .+?: AIR to NIR (\d+) pipeline\(s\) and (\d+) variant\(s\), SPIR-V (\d+) pipeline\(s\) and (\d+) variant\(s\); (\d+) took)");
   static const std::regex rroads(R"(^render roads in .+?: AIR to NIR (\d+) pipeline\(s\), SPIR-V (\d+) pipeline\(s\); (\d+) took)");
+  static const std::regex nvK(R"(^backend nvidia-proprietary: kernel (\S+): SPIR-V \(provisional\) -> NVIDIA compiler \(([0-9]+) B, ([0-9.]+) ms\)$)");
+  static const std::regex nvP(R"(^backend nvidia-proprietary: pipeline (\S+) / (\S+): SPIR-V \(provisional\) -> NVIDIA compiler \(([0-9]+)\+([0-9]+) B\)$)");
+  static const std::regex nvRef(R"(^vk: backend .*REFUSED)");
+  static const std::regex nvL(R"(^backend nvidia-proprietary: function (\S+) linked into (\S+): SPIR-V \(provisional\) -> NVIDIA compiler$)");
   static const std::regex warn(R"((fault|Xid|timed out|lost|FAILED|refused|gave up))", std::regex::icase);
   std::smatch m;
   d.lines++;
   auto air = [&](const std::string &f, double ms, const std::string &how) {
     auto &r = d.functions[f];
-    if (r.road != "spirv") r.road = "air_nir";
+    if (r.road != "spirv" && r.road != "nvidia_spirv") r.road = "air_nir";
     if (r.ms < 0) r.ms = ms;
     r.from_cache = how.find("cache") != std::string::npos;
   };
   auto spv = [&](const std::string &f, const std::string &why) {
     auto &r = d.functions[f];
-    r.road = "spirv";
+    if (r.road != "nvidia_spirv") r.road = "spirv";
     if (r.reason.empty()) r.reason = why;
   };
-  if (std::regex_search(t, m, kAir)) {
+  auto nv = [&](const std::string &f, double ms) {
+    auto &r = d.functions[f];
+    r.road = "nvidia_spirv";
+    if (r.ms < 0) r.ms = ms;
+  };
+  if (std::regex_search(t, m, nvK)) {
+    d.proprietary_kernels++;
+    nv(m[1], atof(m[3].str().c_str()));
+  } else if (std::regex_search(t, m, nvP)) {
+    d.proprietary_pipelines++;
+    d.pipelines[m[1].str() + " / " + m[2].str()].road = "nvidia_spirv";
+    nv(m[1], -1);
+    if (m[2] != "-") nv(m[2], -1);
+  } else if (std::regex_search(t, m, nvL)) {
+    nv(m[1], -1);
+  } else if (std::regex_search(t, m, nvRef)) {
+    if (d.proprietary_refused.empty()) d.proprietary_refused = t;
+  } else if (std::regex_search(t, m, kAir)) {
     air(m[1], atof(m[3].str().c_str()), m[4]);
   } else if (std::regex_search(t, m, kSpv)) {
     spv(m[1], m[3]);

@@ -1,6 +1,7 @@
 // MetalTest - punto de entrada. Compilación unitaria: este archivo incluye el resto.
 #include "common.h"
 #include "driver.mm"
+#include "provenance.mm"
 #include "tests_core.mm"
 #include "tests_more.mm"
 #include "micro.mm"
@@ -29,6 +30,14 @@ static void usage() {
        "  --dispatch-time           NVMTL_DISPATCH_TIME=1: tiempo de GPU por kernel medido por el propio driver\n"
        "  --driver-env K=V          cualquier otra variable (se puede repetir)\n"
        "  --no-driver-hash          no calcular SHA-256 del plugin\n"
+       "\n"
+       "Backend propietario de NVIDIA (xnu-nvg)\n"
+       "  --backend nvk|nvidia-proprietary   NVMTL_BACKEND: el driver Vulkan bajo el plugin Metal\n"
+       "  --icd RUTA                libnvg_vulkan.dylib de xnu-nvg (NVMTL_ICD_LIB)\n"
+       "  --nvmtl-plugin RUTA       carga ese NVMTLDriver (dentro de su .bundle) en el proceso en vez del instalado\n"
+       "  --require-nvidia-proprietary   modo estricto: el plugin no hace fallback (NVMTL_BACKEND_STRICT=1) y una prueba\n"
+       "                            cuya procedencia no se demuestre (backend, compilador, rutas, imágenes, contadores)\n"
+       "                            queda FAIL o UNVERIFIED (implica --driver-log y --air-nir off)\n"
        "\n"
        "Micro\n"
        "  --micro-quick             tamaños pequeños (rápido, menos preciso)\n"
@@ -74,6 +83,7 @@ static void runTest(const TestDef &t, int rep) {
   TestCtx ctx;
   gCtx = &ctx;
   Counters c0 = readCounters();
+  NSDictionary *b0 = gBackendArg == "nvidia-proprietary" ? backendCounters() : nil;
   int th0 = thermal();
   uint64_t alloc0 = dev.currentAllocatedSize, fp0 = physFootprint();
   double u0, s0, u1, s1;
@@ -91,6 +101,7 @@ static void runTest(const TestDef &t, int rep) {
   double wall = nowMs() - t0;
   cpuTimeMs(&u1, &s1);
   Counters c1 = readCounters();
+  NSDictionary *bdelta = b0 ? backendDelta(b0, backendCounters()) : nil;
   NSString *fatal = nil;
   NSDictionary *cd = counterDelta(c0, c1, &fatal);
   if (fatal && ![status isEqualToString:@"FAIL"]) {
@@ -119,6 +130,7 @@ static void runTest(const TestDef &t, int rep) {
     @"allocated_bytes_delta" : @((long long)dev.currentAllocatedSize - (long long)alloc0),
     @"footprint_bytes_delta" : @((long long)physFootprint() - (long long)fp0)
   } mutableCopy];
+  if (bdelta) r[@"backend_delta"] = bdelta;
   [results addObject:r];
   gCtx = nullptr;
   if ([status isEqualToString:@"PASS"]) gPass++;
@@ -185,6 +197,10 @@ int main(int argc, const char **argv) {
       else if (a == "--dispatch-time") dispatchTime = true;
       else if (a == "--driver-env") extraEnv.push_back(val());
       else if (a == "--no-driver-hash") opt.hashDriver = false;
+      else if (a == "--backend") gBackendArg = val();
+      else if (a == "--icd") gIcdArg = val();
+      else if (a == "--nvmtl-plugin") gPluginArg = val();
+      else if (a == "--require-nvidia-proprietary") gRequireProprietary = opt.driverLog = true;
       else if (a == "--micro-quick") opt.microQuick = true;
       else if (a == "--width") opt.w = (NSUInteger)atol(val());
       else if (a == "--height") opt.h = (NSUInteger)atol(val());
@@ -273,6 +289,50 @@ int main(int argc, const char **argv) {
       env("MESA_SHADER_CACHE_DISABLE", "true");
     }
     if (dispatchTime) env("NVMTL_DISPATCH_TIME", "1");
+    if (gRequireProprietary) {
+      if (!gBackendArg.empty() && gBackendArg != "nvidia-proprietary") {
+        fprintf(stderr, "--require-nvidia-proprietary con --backend %s\n", gBackendArg.c_str());
+        return 2;
+      }
+      if (airNir == "on" || opt.requireAirNir) {
+        fprintf(stderr, "--require-nvidia-proprietary: AIR a NIR es de NVK y no existe en ese backend\n");
+        return 2;
+      }
+      gBackendArg = "nvidia-proprietary";
+      env("NVMTL_BACKEND_STRICT", "1");
+      env("NVMTL_AIR_NIR", "0");
+    }
+    if (!gBackendArg.empty()) {
+      if (gBackendArg != "nvk" && gBackendArg != "nvidia-proprietary") {
+        fprintf(stderr, "--backend nvk|nvidia-proprietary\n");
+        return 2;
+      }
+      env("NVMTL_BACKEND", gBackendArg);
+    }
+    if (gBackendArg == "nvidia-proprietary") {
+      if (gIcdArg.empty() && getenv("NVMTL_ICD_LIB")) gIcdArg = getenv("NVMTL_ICD_LIB");
+      if (gIcdArg.empty()) {
+        fprintf(stderr, "--backend nvidia-proprietary necesita --icd RUTA/libnvg_vulkan.dylib\n");
+        return 2;
+      }
+    }
+    if (!gIcdArg.empty()) {
+      char rp[PATH_MAX];
+      if (!realpath(gIcdArg.c_str(), rp)) {
+        fprintf(stderr, "--icd %s: no existe\n", gIcdArg.c_str());
+        return 2;
+      }
+      env("NVMTL_ICD_LIB", rp);
+    }
+    if (!gPluginArg.empty()) {
+      char rp[PATH_MAX];
+      if (!realpath(gPluginArg.c_str(), rp)) {
+        fprintf(stderr, "--nvmtl-plugin %s: no existe\n", gPluginArg.c_str());
+        return 2;
+      }
+      gPluginArg = rp;
+      env("NVMTL_ENABLE", "1");
+    }
     for (auto &kv : extraEnv) {
       size_t eq = kv.find('=');
       if (eq == std::string::npos || eq == 0) {
@@ -283,7 +343,15 @@ int main(int argc, const char **argv) {
     }
     reexecWithDriverEnv(argc, argv);
 
-    NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
+    NSArray<id<MTLDevice>> *devices = nil;
+    if (!gPluginArg.empty()) {
+      // el plugin de desarrollo en este proceso: el instalado no se carga (MTLCopyAllDevices no se llama)
+      id<MTLDevice> pd = loadPluginDevice(gPluginArg.c_str());
+      if (!pd) return 2;
+      devices = @[ pd ];
+      printf("plugin %s cargado en este proceso (--nvmtl-plugin)\n", gPluginArg.c_str());
+    } else
+      devices = MTLCopyAllDevices();
     for (id<MTLDevice> d in devices) printf("GPU %s registryID=0x%llx\n", d.name.UTF8String, (unsigned long long)d.registryID);
     if (list) return 0;
     for (id<MTLDevice> d in devices)
@@ -316,7 +384,11 @@ int main(int argc, const char **argv) {
       @"seed" : opt.seedGiven ? (id)@(opt.seed) : (id)[NSNull null],
       @"micro_quick" : @(opt.microQuick),
       @"driver_log" : @(opt.driverLog),
-      @"require_air_nir" : @(opt.requireAirNir)
+      @"require_air_nir" : @(opt.requireAirNir),
+      @"backend" : gBackendArg.empty() ? (id)[NSNull null] : (id)@(gBackendArg.c_str()),
+      @"icd" : gIcdArg.empty() ? (id)[NSNull null] : (id)@(gIcdArg.c_str()),
+      @"nvmtl_plugin" : gPluginArg.empty() ? (id)[NSNull null] : (id)@(gPluginArg.c_str()),
+      @"require_nvidia_proprietary" : @(gRequireProprietary)
     } mutableCopy];
     NSMutableArray *onlyArr = [NSMutableArray array];
     for (auto &s : opt.only) [onlyArr addObject:@(s.c_str())];
@@ -349,6 +421,22 @@ int main(int argc, const char **argv) {
       @"complete" : @NO
     } mutableCopy];
     report[@"driver"] = driverIdentity();
+    if (!gPluginArg.empty()) {
+      // el plugin que hace el trabajo es el de --nvmtl-plugin, no el que nombra el IORegistry
+      NSMutableDictionary *dd = [report[@"driver"] mutableCopy];
+      NSString *pp = @(gPluginArg.c_str());
+      NSString *bundle = [[[pp stringByDeletingLastPathComponent] stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+      dd[@"plugin_registry_name_bundle"] = dd[@"plugin_bundle"] ?: [NSNull null];
+      dd[@"plugin_bundle"] = bundle;
+      dd[@"plugin_injected"] = @{@"path" : pp, @"sha256" : sha256File(pp) ?: @"?", @"uuid" : ({
+                                   NSString *u = @"?";
+                                   for (uint32_t i = 0; i < _dyld_image_count(); i++)
+                                     if (const char *n = _dyld_get_image_name(i))
+                                       if ([realPath(@(n)) isEqualToString:realPath(pp)]) u = imageUUID(_dyld_get_image_header(i)) ?: @"?";
+                                   u; })};
+      dd[@"plugin_version"] = [NSString stringWithFormat:@"%@ (development build, --nvmtl-plugin)", dd[@"plugin_version"] ?: @"?"];
+      report[@"driver"] = dd;
+    }
     flush();
     NSDictionary *drv = report[@"driver"];
     printf("Driver: %s %s | plugin %s | %s\n", [drv[@"nullmoth_driver_version"] ?: @"(sin /Library/NullMoth/driver-version)" UTF8String],
@@ -369,11 +457,13 @@ int main(int argc, const char **argv) {
     }
     gCurrentTest = "(final)";
     finishDriverLog();
+    finishProvenance(gDriverLogPath ? &gDriverLogParsed : nullptr);
     // finishDriverLog puede haber cambiado estados (--require-air-nir): recontar
-    gPass = gFail = gSkip = 0;
+    gPass = gFail = gSkip = gUnverified = 0;
     for (NSDictionary *r in results) {
       NSString *s = r[@"status"];
       if ([s isEqualToString:@"PASS"]) gPass++;
+      else if ([s isEqualToString:@"UNVERIFIED"]) gUnverified++;
       else if ([s isEqualToString:@"FAIL"] || [s isEqualToString:@"TIMEOUT"]) gFail++;
       else gSkip++;
     }
@@ -382,11 +472,12 @@ int main(int argc, const char **argv) {
     report[@"pipelines_total"] = @{@"count" : @(gPipelines.count), @"ms" : @(pipeMs)};
     report[@"counters_end"] = countersDict(readCounters());
     report[@"finished"] = [iso stringFromDate:[NSDate date]];
-    report[@"summary"] = @{@"pass" : @(gPass), @"fail" : @(gFail), @"unsupported" : @(gSkip)};
+    report[@"summary"] = @{@"pass" : @(gPass), @"fail" : @(gFail), @"unsupported" : @(gSkip), @"unverified" : @(gUnverified)};
     report[@"complete"] = @YES;
     flush();
-    printf("PASS %d FAIL %d UNSUPPORTED %d | AIR a NIR: %s | %s\n", gPass, gFail, gSkip, [report[@"air_to_nir_route"] description].UTF8String,
-           output.UTF8String);
-    return gFail ? 1 : 0;
+    printf("PASS %d FAIL %d UNSUPPORTED %d UNVERIFIED %d | AIR a NIR: %s | NVIDIA propietario: %s | %s\n", gPass, gFail, gSkip, gUnverified,
+           [report[@"air_to_nir_route"] description].UTF8String,
+           report[@"nvidia_proprietary"] ? [report[@"nvidia_proprietary"][@"verdict"] UTF8String] : "no pedido", output.UTF8String);
+    return gFail ? 1 : (gRequireProprietary && gUnverified) ? 4 : 0;
   }
 }
