@@ -17,6 +17,9 @@
 //   backend nvidia-proprietary: pipeline V / F: SPIR-V (provisional) -> NVIDIA compiler (N+M B)
 //   backend nvidia-proprietary: function F linked into K: SPIR-V (provisional) -> NVIDIA compiler
 //   vk: backend nvidia-proprietary REFUSED - ... (no Vulkan device, no fallback)
+// NVGMetal (nvg-core, metal/core/nvg_rules.c de xnu-nvg) rechaza lo que la GPU no tiene devolviendo nil y escribiendo
+// una línea por rechazo, con el motivo exacto del veredicto de nvg_check:
+//   nvg-core: UNSUPPORTED (SELECTOR): MOTIVO      p. ej. "nvg-core: UNSUPPORTED (newTextureWithDescriptor:): ASTC: ..."
 // Con NVMTL_DISPATCH_TIME=1 escribe $TMPDIR/nvmtl-disptime-<pid>.log:
 //   cb N d I NOMBRE threads AxBxC tg DxExF gpu_us X gap_us Y
 #pragma once
@@ -39,6 +42,21 @@ struct FunctionRoute {
   bool translator_reflection = false;  // "is made with the translator"
 };
 
+// Un rechazo por capacidad de NVGMetal: el selector que devolvió nil y el motivo tal cual
+struct DriverRefusal {
+  std::string selector;
+  std::string reason;
+};
+
+inline bool driver_refusal_line(const std::string &t, DriverRefusal &r) {
+  static const std::regex re(R"(^nvg-core: UNSUPPORTED \(([^)]+)\): (.+)$)");
+  std::smatch m;
+  if (!std::regex_match(t, m, re)) return false;
+  r.selector = m[1];
+  r.reason = m[2];
+  return true;
+}
+
 struct DriverLog {
   bool found = false;
   int road_on = -1;  // 1 ON, 0 off, -1 sin línea
@@ -50,6 +68,7 @@ struct DriverLog {
   std::vector<std::string> warnings;  // líneas con fault / Xid / timed out / lost / FAILED (hasta 200)
   long proprietary_kernels = 0, proprietary_pipelines = 0;
   std::string proprietary_refused;     // la primera línea "vk: backend ... REFUSED"
+  long nvg_unsupported = 0;            // líneas "nvg-core: UNSUPPORTED (...)" (rechazos por capacidad)
   size_t lines = 0;
 };
 
@@ -93,7 +112,10 @@ inline void driver_log_line(DriverLog &d, const std::string &t) {
     r.road = "nvidia_spirv";
     if (r.ms < 0) r.ms = ms;
   };
-  if (std::regex_search(t, m, nvK)) {
+  DriverRefusal refusal;
+  if (driver_refusal_line(t, refusal)) {
+    d.nvg_unsupported++;
+  } else if (std::regex_search(t, m, nvK)) {
     d.proprietary_kernels++;
     nv(m[1], atof(m[3].str().c_str()));
   } else if (std::regex_search(t, m, nvP)) {
@@ -166,6 +188,33 @@ inline DriverLog read_driver_log(const std::string &path, long pid) {
   }
   fclose(f);
   return d;
+}
+
+// Rechazos de NVGMetal que escribió el proceso pid a partir del byte offset del log (lo que ha provocado una prueba;
+// offset es el tamaño del log al empezarla). found queda a false si el log no se puede abrir.
+inline std::vector<DriverRefusal> read_driver_refusals(const std::string &path, long pid, long offset, bool *found = nullptr) {
+  std::vector<DriverRefusal> out;
+  FILE *f = fopen(path.c_str(), "r");
+  if (found) *found = f != nullptr;
+  if (!f) return out;
+  if (offset > 0 && fseek(f, offset, SEEK_SET) != 0) {
+    fclose(f);
+    return out;
+  }
+  const std::string prefix = "pid " + std::to_string(pid) + " NVMTL: ";
+  std::string line;
+  char buf[4096];
+  while (fgets(buf, sizeof buf, f)) {
+    line += buf;
+    if (line.empty() || line.back() != '\n') {
+      if (!feof(f)) continue;
+    }
+    DriverRefusal r;
+    if (line.rfind(prefix, 0) == 0 && driver_refusal_line(trim(line.substr(prefix.size())), r)) out.push_back(r);
+    line.clear();
+  }
+  fclose(f);
+  return out;
 }
 
 struct DispatchTime {

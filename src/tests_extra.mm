@@ -2,9 +2,12 @@
 // dispositivo anuncia y por lo que de verdad hace:
 //   PASS         anunciada y el resultado de la GPU coincide con la CPU
 //   FAIL         anunciada y el resultado es incorrecto, o anuncia algo que esta GPU no puede cumplir
-//   UNSUPPORTED  no anunciada (el motivo dice qué falta)
+//   UNSUPPORTED  no anunciada (el motivo dice qué falta), o pedida y rechazada por el driver con su motivo (ASTC,
+//                memoryless e imageblocks se prueban por capacidad: el motivo es el texto exacto de NVGMetal)
 //   UNVERIFIED   la procedencia del backend no se puede demostrar (provenance.mm, igual que en las demás suites)
 // Nada se rebaja: si el dispositivo anuncia una función, se ejecuta y se compara.
+
+#include <sys/stat.h>
 
 static NSString *familiesNote() {
   NSMutableArray *a = [NSMutableArray array];
@@ -30,6 +33,30 @@ static std::vector<simd_float4> readTextureFloat(id<MTLTexture> t, NSString *lab
   done(c);
   auto v = (const simd_float4 *)o.contents;
   return std::vector<simd_float4>(v, v + t.width * t.height);
+}
+
+// Rechazo por capacidad. Lo que la GPU no tiene se pide de verdad: si el driver lo crea, se ejecuta y se compara; si
+// devuelve nil, la prueba es UNSUPPORTED con el motivo exacto que NVGMetal escribe en su log
+// ("nvg-core: UNSUPPORTED (SELECTOR): MOTIVO", driver_log.h). Un nil sin motivo es un rechazo sucio: FAIL.
+// Sin log del driver (--driver-log o --require-nvidia-proprietary) el motivo no se puede comprobar y se dice.
+static long driverLogMark() {
+  if (!gDriverLogPath) return -1;
+  struct stat st;
+  return stat(gDriverLogPath.UTF8String, &st) == 0 ? (long)st.st_size : 0;
+}
+[[noreturn]] static void refusedByDriver(const char *selector, long mark, NSString *what) {
+  if (mark < 0) skip(fmt(@"%@: %s returned nil (the driver's reason was not checked: run with --driver-log)", what, selector));
+  bool found = false;
+  auto rs = mt::read_driver_refusals(gDriverLogPath.UTF8String, getpid(), mark, &found);
+  for (auto it = rs.rbegin(); it != rs.rend(); ++it)
+    if (it->selector == selector) {
+      metricObj(@"refused_by", @(selector));
+      skip(@(it->reason.c_str()));
+    }
+  require(false, fmt(@"%@: %s returned nil and the driver gave no reason (%@; NVGMetal must write \"nvg-core: UNSUPPORTED (%s): "
+                     @"<reason>\" when it refuses)",
+                     what, selector, found ? @"no such line in its log" : @"its log was not found", selector));
+  abort();
 }
 
 static void registerExtraTests() {
@@ -70,14 +97,19 @@ static void registerExtraTests() {
   });
 
   reg("extra", "extra_astc_textures", [] {
-    // ASTC es de las familias Apple (Apple2+). Las GPU de escritorio de NVIDIA no lo decodifican en hardware; un driver
-    // que lo anuncie tiene que decodificarlo bien, y eso se comprueba aquí.
-    if (![dev supportsFamily:MTLGPUFamilyApple2]) skip(fmt(@"ASTC not advertised (needs an Apple2+ family; device: %@)", familiesNote()));
+    // Por capacidad, no por familia: se pide una textura ASTC 4x4 LDR. Las GPU de escritorio de NVIDIA no tienen
+    // decodificador ASTC; NVGMetal la rechaza con su motivo (no la emula). Un driver que la cree tiene que
+    // decodificarla bien, y eso se comprueba aquí.
     auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatASTC_4x4_LDR width:8 height:8 mipmapped:NO];
     d.usage = MTLTextureUsageShaderRead;
     d.storageMode = hostTexStorage();
+    const long mark = driverLogMark();
     id<MTLTexture> t = [dev newTextureWithDescriptor:d];
-    require(t != nil, @"ASTC 4x4 LDR texture allocation failed although ASTC is advertised");
+    if (!t) {
+      require(![dev supportsFamily:MTLGPUFamilyApple2],
+              fmt(@"ASTC 4x4 LDR texture allocation failed although the device claims Apple2 (%@)", familiesNote()));
+      refusedByDriver("newTextureWithDescriptor:", mark, @"ASTC 4x4 LDR texture");
+    }
     // bloque de color constante ("void extent"): bits 0-8 0x1FC, bit 9 LDR, bits 10-11 11, extensión toda a unos,
     // y RGBA en UNORM16. Cuatro bloques de 16 bytes para 8x8.
     uint64_t blk[2] = {0xFFFFFFFFFFFFFDFCull, 0xFFFFull << 48 | 0xBFBFull << 32 | 0x8080ull << 16 | 0x4040ull};
@@ -90,6 +122,52 @@ static void registerExtraTests() {
       require(simd_reduce_max(simd_abs(px[i] - ex)) < 2.f / 255, fmt(@"ASTC texel %zu: got %.4f,%.4f,%.4f,%.4f expected %.4f,%.4f,%.4f,1", i,
                                                                    px[i][0], px[i][1], px[i][2], px[i][3], ex[0], ex[1], ex[2]));
     return @"ASTC 4x4 LDR constant-colour blocks decoded exactly (8x8)";
+  });
+
+  reg("extra", "extra_memoryless", [] {
+    // Por capacidad: un adjunto MSAA 4x en MTLStorageModeMemoryless (memoria de tesela de las GPU Apple), borrado y
+    // resuelto a una textura normal. Sin memoria de tesela, NVGMetal lo rechaza con su motivo.
+    auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:32 height:32 mipmapped:NO];
+    d.textureType = MTLTextureType2DMultisample;
+    d.sampleCount = 4;
+    d.usage = MTLTextureUsageRenderTarget;
+    d.storageMode = MTLStorageModeMemoryless;
+    const long mark = driverLogMark();
+    id<MTLTexture> ms = [dev newTextureWithDescriptor:d];
+    if (!ms) refusedByDriver("newTextureWithDescriptor:", mark, @"memoryless 4x MSAA render target");
+    require(ms.storageMode == MTLStorageModeMemoryless, fmt(@"memoryless texture created with storage mode %lu", (unsigned long)ms.storageMode));
+    auto rt = tex(MTLPixelFormatRGBA8Unorm, 32, 32, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    auto pd = pass(ms);
+    pd.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 1);
+    pd.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+    pd.colorAttachments[0].resolveTexture = rt;
+    auto c = cmd(@"memoryless resolve");
+    [[c renderCommandEncoderWithDescriptor:pd] endEncoding];
+    auto out = readback(c, rt);
+    done(c);
+    checkPixel(out, 64, 128, 191, 255);
+    return @"4x MSAA memoryless attachment cleared and resolved to a normal texture (32x32)";
+  });
+
+  reg("extra", "extra_imageblocks", [] {
+    // Por capacidad: un render pass con imageblockSampleLength > 0. Los imageblocks viven en la memoria de tesela
+    // (familia Apple4+); sin ella, NVGMetal rechaza el encoder con su motivo. Aceptarlos sin anunciar Apple4 sería
+    // prometer algo que la GPU no tiene.
+    auto rt = tex(MTLPixelFormatRGBA8Unorm, 32, 32, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    auto pd = pass(rt);
+    pd.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 1);
+    pd.imageblockSampleLength = 16;
+    auto c = cmd(@"imageblock pass");
+    const long mark = driverLogMark();
+    id<MTLRenderCommandEncoder> e = [c renderCommandEncoderWithDescriptor:pd];
+    if (!e) refusedByDriver("renderCommandEncoderWithDescriptor:", mark, @"render pass with imageblockSampleLength 16");
+    [e endEncoding];
+    require([dev supportsFamily:MTLGPUFamilyApple4],
+            fmt(@"render pass with imageblockSampleLength 16 accepted on a device without tile memory (Apple4+; device: %@)", familiesNote()));
+    auto out = readback(c, rt);
+    done(c);
+    checkPixel(out, 64, 128, 191, 255);
+    return @"render pass with a 16-byte imageblock accepted and cleared (32x32)";
   });
 
   reg("extra", "extra_sparse_textures", [] {

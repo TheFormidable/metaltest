@@ -78,6 +78,40 @@ int main() {
   fclose(ft);
   auto dt = mt::read_dispatch_times(tp);
   CHECK(dt["microNop"].count == 2 && near(dt["microNop"].gpu_us[1], 4.5));
+  // rechazos por capacidad de NVGMetal: el motivo tal cual, solo los del pid y solo desde el offset de la prueba
+  mt::DriverRefusal rf;
+  CHECK(mt::driver_refusal_line("nvg-core: UNSUPPORTED (newTextureWithDescriptor:): ASTC: the GPU has no ASTC decoder "
+                                "(textureCompressionASTC_LDR = 0); not emulated, decision of 2026-12-04; use BC1-BC7",
+                                rf) &&
+        rf.selector == "newTextureWithDescriptor:" &&
+        rf.reason == "ASTC: the GPU has no ASTC decoder (textureCompressionASTC_LDR = 0); not emulated, decision of 2026-12-04; use BC1-BC7");
+  CHECK(!mt::driver_refusal_line("nvg-core: UNSUPPORTED newTextureWithDescriptor: sin paréntesis", rf));
+  CHECK(!mt::driver_refusal_line("nvg-core: UNSUPPORTED (x): ", rf));
+  mt::DriverLog dr;
+  mt::driver_log_line(dr, "nvg-core: UNSUPPORTED (renderCommandEncoderWithDescriptor:): imageblocks need tile memory");
+  CHECK(dr.nvg_unsupported == 1 && dr.warnings.empty());
+  fl = fopen(lp, "w");
+  fprintf(fl, "pid 11 NVMTL: nvg-core: UNSUPPORTED (newTextureWithDescriptor:): antes de la prueba\n");
+  fclose(fl);
+  long mark = 0;
+  {
+    FILE *fm = fopen(lp, "r");
+    fseek(fm, 0, SEEK_END);
+    mark = ftell(fm);
+    fclose(fm);
+  }
+  fl = fopen(lp, "a");
+  fprintf(fl, "pid 12 NVMTL: nvg-core: UNSUPPORTED (newTextureWithDescriptor:): otro proceso\n");
+  fprintf(fl, "pid 11 NVMTL: nvg-core: UNSUPPORTED (newTextureWithDescriptor:): MTLStorageModeMemoryless: needs tile memory, "
+              "which this GPU does not have\n");
+  fprintf(fl, "pid 11 NVMTL: air-nir: kernel c: AIR to NIR (1.0 ms, translated)\n");
+  fclose(fl);
+  bool lfound = false;
+  auto rs = mt::read_driver_refusals(lp, 11, mark, &lfound);
+  CHECK(lfound && rs.size() == 1 && rs[0].reason == "MTLStorageModeMemoryless: needs tile memory, which this GPU does not have");
+  CHECK(mt::read_driver_refusals(lp, 11, 0).size() == 2);
+  mt::read_driver_refusals("/nonexistent/metaltest.log", 11, 0, &lfound);
+  CHECK(!lfound);
   remove(lp);
   remove(tp);
   printf(fails ? "%d FALLOS\n" : "todo bien\n", fails);
