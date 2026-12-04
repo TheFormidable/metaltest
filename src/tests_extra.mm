@@ -194,8 +194,9 @@ static void registerExtraTests() {
     auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:512 height:512 mipmapped:NO];
     td.storageMode = MTLStorageModePrivate;
     td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    const long tmark = driverLogMark();
     id<MTLTexture> t = [heap newTextureWithDescriptor:td];
-    require(t != nil, @"sparse texture allocation failed");
+    if (!t) refusedByDriver("newTextureWithDescriptor:", tmark, @"512x512 RGBA8Unorm sparse texture (ShaderRead | RenderTarget)");
     MTLSize ts = [dev sparseTileSizeWithTextureType:MTLTextureType2D pixelFormat:MTLPixelFormatRGBA8Unorm sampleCount:1];
     require(ts.width && ts.height, @"sparse tile size is 0");
     auto c = cmd(@"sparse map");
