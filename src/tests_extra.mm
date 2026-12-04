@@ -126,7 +126,8 @@ static void registerExtraTests() {
 
   reg("extra", "extra_memoryless", [] {
     // Por capacidad: un adjunto MSAA 4x en MTLStorageModeMemoryless (memoria de tesela de las GPU Apple), borrado y
-    // resuelto a una textura normal. Sin memoria de tesela, NVGMetal lo rechaza con su motivo.
+    // resuelto a una textura normal. Sin memoria de tesela, NVGMetal lo rechaza con su motivo; aceptarlo sin anunciar
+    // una familia Apple es FAIL aunque la resolución sea correcta.
     auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:32 height:32 mipmapped:NO];
     d.textureType = MTLTextureType2DMultisample;
     d.sampleCount = 4;
@@ -146,6 +147,12 @@ static void registerExtraTests() {
     auto out = readback(c, rt);
     done(c);
     checkPixel(out, 64, 128, 191, 255);
+    // memoryless es memoria de tesela (todas las familias Apple); un driver sin ella que la acepte la está simulando
+    // con memoria normal, y eso no se da por bueno aunque el resultado coincida (metal/docs/11 de xnu-nvg)
+    require([dev supportsFamily:MTLGPUFamilyApple1],
+            fmt(@"memoryless texture accepted on a device without tile memory (no Apple family; device: %@): it can only be "
+                @"backed by ordinary memory, which is not memoryless (resolve was correct)",
+                familiesNote()));
     return @"4x MSAA memoryless attachment cleared and resolved to a normal texture (32x32)";
   });
 
