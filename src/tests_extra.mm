@@ -178,16 +178,19 @@ static void registerExtraTests() {
   });
 
   reg("extra", "extra_sparse_textures", [] {
-    // Las texturas dispersas (MTLHeapTypeSparse) son de la familia Apple6+ en Metal.
-    if (![dev supportsFamily:MTLGPUFamilyApple6]) skip(fmt(@"sparse textures not advertised (needs an Apple6+ family; device: %@)", familiesNote()));
+    // Por capacidad, no por familia: un driver que no declara familias Apple puede tener texturas dispersas. Se pide un
+    // heap MTLHeapTypeSparse de verdad: si el driver lo crea, sparseTileSizeInBytes tiene que ser > 0 y el mapeo se
+    // ejecuta y se compara; si devuelve nil, UNSUPPORTED con el motivo de NVGMetal (nil sin motivo: FAIL).
     const NSUInteger tile = dev.sparseTileSizeInBytes;
-    require(tile > 0, @"sparse textures advertised but sparseTileSizeInBytes is 0");
     auto hd = [MTLHeapDescriptor new];
     hd.type = MTLHeapTypeSparse;
     hd.storageMode = MTLStorageModePrivate;
-    hd.size = tile * 64;
+    hd.size = (tile ? tile : 65536) * 64;
+    const long mark = driverLogMark();
     id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
-    require(heap != nil, @"sparse heap allocation failed");
+    if (!heap) refusedByDriver("newHeapWithDescriptor:", mark, fmt(@"sparse heap (sparseTileSizeInBytes %lu)", (unsigned long)tile));
+    require(tile > 0, @"sparse heap created but sparseTileSizeInBytes is 0");
+    metric(@"sparse_tile_bytes", tile);
     auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:512 height:512 mipmapped:NO];
     td.storageMode = MTLStorageModePrivate;
     td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
