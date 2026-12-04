@@ -208,8 +208,23 @@ static void registerExtraTests() {
     [[c renderCommandEncoderWithDescriptor:pd] endEncoding];
     auto out = readback(c, t);
     done(c);
-    checkPixel(out, 64, 128, 191, 255, 1, std::min<NSUInteger>(ts.width, 32), std::min<NSUInteger>(ts.height, 32));
-    return fmt(@"one %lux%lu tile mapped in a sparse heap, cleared and read back", (unsigned long)ts.width, (unsigned long)ts.height);
+    // readback() copies with the texture's own pitch (rowBytes(512, 4)): every texel is read at that pitch.
+    const NSUInteger cw = std::min<NSUInteger>(ts.width, 32), ch = std::min<NSUInteger>(ts.height, 32);
+    for (NSUInteger y = 0; y < ch; y++)
+      for (NSUInteger x = 0; x < cw; x++) {
+        const uint8_t *v = pixelAt(out, x, y, t.width);
+        require(abs(v[0] - 64) <= 1 && abs(v[1] - 128) <= 1 && abs(v[2] - 191) <= 1 && abs(v[3] - 255) <= 1,
+                fmt(@"mapped tile: pixel %lu,%lu RGBA got %d,%d,%d,%d expected 64,128,191,255", (unsigned long)x, (unsigned long)y, v[0], v[1],
+                    v[2], v[3]));
+      }
+    // The tile next to it was never mapped: it reads 0 (the unmapped half of the contract).
+    if (ts.width < t.width) {
+      const uint8_t *u = pixelAt(out, ts.width, 0, t.width);
+      require(!u[0] && !u[1] && !u[2] && !u[3], fmt(@"unmapped tile: pixel %lu,0 RGBA got %d,%d,%d,%d expected 0,0,0,0", (unsigned long)ts.width,
+                                                     u[0], u[1], u[2], u[3]));
+    }
+    return fmt(@"one %lux%lu tile mapped in a sparse heap, cleared and read back; the unmapped tile next to it reads 0", (unsigned long)ts.width,
+               (unsigned long)ts.height);
   });
 
   reg("extra", "extra_tile_shaders", [] {
