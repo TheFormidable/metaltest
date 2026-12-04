@@ -36,11 +36,20 @@ static id<MTLDevice> loadPluginDevice(const char *path) {
     return nil;
   }
   Class cls = objc_lookUpClass("NVMTLDevice");
-  io_service_t svc = IOServiceGetMatchingService(kIOMasterPortDefault, IOServiceMatching("NVAccel"));
+  // El acelerador de NVIDIA: NVAccel (NullMoth) o NVGAccelerator (el de xnu-nvg sobre NVGRM). Se usa el primero que haya.
+  const char *accel = NULL;
+  io_service_t svc = 0;
+  for (const char *c : {"NVAccel", "NVGAccelerator"})
+    if ((svc = IOServiceGetMatchingService(kIOMasterPortDefault, IOServiceMatching(c)))) { accel = c; break; }
+  if (!svc) {
+    fprintf(stderr, "--nvmtl-plugin: no hay ningún acelerador de NVIDIA (ni NVAccel ni NVGAccelerator) en el registro de IOKit\n");
+    return nil;
+  }
   SEL ini = sel_registerName("initWithAcceleratorPort:");
-  id d = (cls && svc) ? ((id(*)(id, SEL, mach_port_t))objc_msgSend)([cls alloc], ini, svc) : nil;
-  if (svc) IOObjectRelease(svc);
-  if (!d) fprintf(stderr, "--nvmtl-plugin: el plugin %s no hizo ningún dispositivo (mira su log)\n", path);
+  id d = cls ? ((id(*)(id, SEL, mach_port_t))objc_msgSend)([cls alloc], ini, svc) : nil;
+  IOObjectRelease(svc);
+  if (!d) fprintf(stderr, "--nvmtl-plugin: el plugin %s no hizo ningún dispositivo sobre %s (mira su log)\n", path, accel);
+  else fprintf(stderr, "--nvmtl-plugin: dispositivo sobre el acelerador %s\n", accel);
   return (id<MTLDevice>)d;
 }
 
